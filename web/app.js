@@ -31,6 +31,21 @@ try { collapsed = new Set(JSON.parse(localStorage.getItem("collapsed")) || []); 
 // iOS ignores programmatic volume changes — without WebAudio it falls back to a hard cut
 const canFade = (() => { const a = document.createElement("audio"); a.volume = 0.5; return a.volume === 0.5; })();
 
+// ---------- audio session (background playback) ----------
+// iOS silences a suspended AudioContext the moment the screen blanks, and it
+// suspends one on every backgrounding. Declaring a "playback" session keeps the
+// graph running with the phone locked and ignores the ringer switch. Safari
+// 16.4+ / iOS 16.4+ only — older iOS has no way to keep WebAudio alive, so it
+// must stay off the graph entirely (see webAudio below).
+
+const hasAudioSession = "audioSession" in navigator;
+
+function claimPlaybackSession() {
+  if (!hasAudioSession) return;
+  try { navigator.audioSession.type = "playback"; } catch (_) {}
+}
+claimPlaybackSession();
+
 // ---------- WebAudio fades (mobile) ----------
 // Element volume is read-only on iOS, so crossfades run through gain nodes when
 // possible. createMediaElementSource taints cross-origin media unless the bucket
@@ -57,6 +72,11 @@ function ensureGraph() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) { webAudio = false; return; }
   audioCtx = new AC();
+  // a context that suspends while a deck is playing means silent playback, not
+  // paused playback — claw it back as soon as the platform allows
+  audioCtx.addEventListener("statechange", () => {
+    if (audioCtx.state === "suspended" && !audio.paused) resumeCtx();
+  });
   for (const el of [deckA, deckB]) {
     const src = audioCtx.createMediaElementSource(el);
     const g = audioCtx.createGain();
@@ -65,6 +85,12 @@ function ensureGraph() {
     el.volume = 1;            // gain owns loudness from here on
     gains.set(el, g);
   }
+}
+
+function resumeCtx() {
+  if (!audioCtx || audioCtx.state === "running") return;
+  claimPlaybackSession();     // session type can be reset by an interruption
+  audioCtx.resume().catch(() => {});
 }
 
 // one volume knob for both modes: gain node when the graph runs, element volume otherwise
@@ -77,7 +103,7 @@ function setVol(el, v) {
 // AudioContext starts suspended — fix both inside the first real gesture
 function unlockAudio() {
   ensureGraph();
-  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  resumeCtx();
   if (blessed || fading) return;   // during a fade the idle deck is the outgoing one
   blessed = true;
   const idle = audio === deckA ? deckB : deckA;
@@ -131,8 +157,12 @@ async function loadPlaylist() {
     base = Array.isArray(data) ? "" : data.base || "";
     if (base && !base.endsWith("/")) base += "/";
     setStorageUI(Array.isArray(data) ? null : data.usedBytes);
-    // decide fade mode before any src is set: crossorigin must be in place first
-    webAudio = await probeCors();
+    // decide fade mode before any src is set: crossorigin must be in place first.
+    // The graph is a last resort — it is the only way to fade where element
+    // volume is read-only, but it costs background playback unless the audio
+    // session can be claimed. Screen-off music beats a crossfade, so anywhere
+    // else (desktop, Android, pre-16.4 iOS) the decks stay unrouted.
+    webAudio = !canFade && hasAudioSession && (await probeCors());
     if (webAudio) { deckA.crossOrigin = "anonymous"; deckB.crossOrigin = "anonymous"; }
     try { durations = JSON.parse(localStorage.getItem("durations")) || {}; } catch (_) { durations = {}; }
     rebuildOrder();
@@ -415,6 +445,7 @@ function wireDeck(el) {
     const i = currentIndex();
     if (i < 0 || !isFinite(el.duration)) return;
     const path = tracks[i].path;
+    updatePositionState();    // lock-screen scrubber needs a duration to draw
     if (!durations[path]) {
       durations[path] = el.duration;
       try { localStorage.setItem("durations", JSON.stringify(durations)); } catch (_) {}
@@ -427,15 +458,17 @@ function wireDeck(el) {
     if (el !== audio) return;
     timeNow.textContent = lcdTime(el.currentTime);
     if (!seeking && el.duration) seek.value = (el.currentTime / el.duration) * 1000;
-    if ((el.currentTime | 0) % 5 === 0) saveLast();
+    if ((el.currentTime | 0) % 5 === 0) { saveLast(); updatePositionState(); }
     maybeMix();
   });
 
   el.addEventListener("play", () => {
     if (el !== audio) return;
+    resumeCtx();              // a lock/unlock cycle can leave the context suspended
     stateLed.className = "state-led play";
     setChannels(true);
     setPlaybackState("playing");
+    updatePositionState();
     vizRun();
   });
 
@@ -444,6 +477,7 @@ function wireDeck(el) {
     stateLed.className = "state-led pause";
     setChannels(false);
     setPlaybackState("paused");
+    updatePositionState();
   });
 
   el.addEventListener("ended", () => {
@@ -515,7 +549,11 @@ function vizFrame() {
   requestAnimationFrame(vizFrame);
 }
 
-document.addEventListener("visibilitychange", () => { if (!document.hidden) vizRun(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  resumeCtx();     // unlocking the phone is the first chance to undo a suspend
+  vizRun();
+});
 
 // ---------- ui wiring ----------
 
@@ -580,9 +618,17 @@ seek.addEventListener("input", () => { seeking = true; });
 seek.addEventListener("change", () => {
   if (audio.duration) audio.currentTime = (seek.value / 1000) * audio.duration;
   seeking = false;
+  updatePositionState();
 });
 
 // ---------- media session (lock screen) ----------
+
+// artwork is what makes the lock screen treat this as a real player rather than
+// a stray tab; without it iOS may drop the controls once the app is backgrounded
+const ARTWORK = [
+  { src: "icon-192.png", sizes: "192x192", type: "image/png" },
+  { src: "icon-512.png", sizes: "512x512", type: "image/png" },
+];
 
 function updateMediaSession(t) {
   if (!("mediaSession" in navigator)) return;
@@ -590,22 +636,46 @@ function updateMediaSession(t) {
     title: t.title,
     artist: t.artist || "",
     album: t.album || "",
+    artwork: ARTWORK,
   });
+  updatePositionState();
 }
 
 function setPlaybackState(state) {
   if ("mediaSession" in navigator) navigator.mediaSession.playbackState = state;
 }
 
+function updatePositionState() {
+  if (!("mediaSession" in navigator) || !navigator.mediaSession.setPositionState) return;
+  const dur = audio.duration;
+  if (!isFinite(dur) || dur <= 0) return;
+  try {
+    navigator.mediaSession.setPositionState({
+      duration: dur,
+      playbackRate: audio.playbackRate || 1,
+      position: Math.min(Math.max(audio.currentTime, 0), dur),
+    });
+  } catch (_) {}
+}
+
 if ("mediaSession" in navigator) {
   const ms = navigator.mediaSession;
-  ms.setActionHandler("play", play);
+  ms.setActionHandler("play", () => { resumeCtx(); play(); });
   ms.setActionHandler("pause", pause);
   ms.setActionHandler("previoustrack", prev);
   ms.setActionHandler("nexttrack", next);
-  try {
-    ms.setActionHandler("seekto", (e) => { if (e.seekTime != null) audio.currentTime = e.seekTime; });
-  } catch (_) {}
+  for (const [action, fn] of [
+    ["stop", stop],
+    ["seekto", (e) => { if (e.seekTime != null) audio.currentTime = e.seekTime; updatePositionState(); }],
+    ["seekbackward", (e) => { audio.currentTime = Math.max(0, audio.currentTime - (e.seekOffset || 10)); updatePositionState(); }],
+    ["seekforward", (e) => {
+      const d = audio.duration;
+      audio.currentTime = Math.min(isFinite(d) ? d : Infinity, audio.currentTime + (e.seekOffset || 10));
+      updatePositionState();
+    }],
+  ]) {
+    try { ms.setActionHandler(action, fn); } catch (_) {}   // unsupported actions throw
+  }
 }
 
 // ---------- service worker ----------
