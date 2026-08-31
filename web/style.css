@@ -249,6 +249,7 @@ body {
   box-shadow: inset 1px 1px 0 var(--lo), inset -1px -1px 0 var(--hi);
 }
 .tbtn.mode.on svg { filter: drop-shadow(0 0 2px var(--lcd-green)); }
+.tbtn:disabled { opacity: .4; cursor: default; }
 
 /* nine 36px buttons don't fit very narrow phones — shrink a notch */
 @media (max-width: 379px) {

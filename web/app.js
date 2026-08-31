@@ -28,15 +28,18 @@ let fading = null;      // {id, from} while a crossfade is running
 const MIX_SECS = 6;
 let collapsed = new Set();   // album names folded shut in the playlist tree
 try { collapsed = new Set(JSON.parse(localStorage.getItem("collapsed")) || []); } catch (_) {}
-// iOS ignores programmatic volume changes — without WebAudio it falls back to a hard cut
+// iOS ignores programmatic volume changes — there it falls back to a hard cut
 const canFade = (() => { const a = document.createElement("audio"); a.volume = 0.5; return a.volume === 0.5; })();
 
 // ---------- audio session (background playback) ----------
-// iOS silences a suspended AudioContext the moment the screen blanks, and it
-// suspends one on every backgrounding. Declaring a "playback" session keeps the
-// graph running with the phone locked and ignores the ringer switch. Safari
-// 16.4+ / iOS 16.4+ only — older iOS has no way to keep WebAudio alive, so it
-// must stay off the graph entirely (see webAudio below).
+// Nothing here may route a deck into an AudioContext. iOS suspends WebAudio the
+// instant the screen blanks, and audioSession.type = "playback" does not reliably
+// hold it open — the deck keeps advancing with no sound. Plain media elements
+// keep playing while locked, so the elements own their own output and crossfades
+// exist only where element volume is writable. Screen-off music beats a crossfade.
+//
+// The session claim still earns its keep on iOS 16.4+: it marks this as a playback
+// app so the ringer switch stops muting it. Re-assert it after an interruption.
 
 const hasAudioSession = "audioSession" in navigator;
 
@@ -46,65 +49,21 @@ function claimPlaybackSession() {
 }
 claimPlaybackSession();
 
-// ---------- WebAudio fades (mobile) ----------
-// Element volume is read-only on iOS, so crossfades run through gain nodes when
-// possible. createMediaElementSource taints cross-origin media unless the bucket
-// serves CORS, so the graph is only enabled after probeCors() confirms it.
+// ---------- decks ----------
 
-let webAudio = false;   // decided once per load, before any src is set
-let audioCtx = null;
-const gains = new Map();      // deck element -> GainNode
-let blessed = false;          // idle deck has had a user-gesture play()
+// element volume is the only volume knob; a no-op where it is read-only
+function setVol(el, v) { el.volume = v; }
 
 // ~50ms of silent wav — used to bless the idle deck inside a tap
 const SILENCE = "data:audio/wav;base64,UklGRnQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+let blessed = false;          // idle deck has had a user-gesture play()
 
-async function probeCors() {
-  if (!tracks.length) return false;
-  try {
-    const res = await fetch(trackURL(tracks[0]), { method: "HEAD", mode: "cors" });
-    return res.ok;
-  } catch (_) { return false; }
-}
-
-function ensureGraph() {
-  if (!webAudio || audioCtx) return;
-  const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) { webAudio = false; return; }
-  audioCtx = new AC();
-  // a context that suspends while a deck is playing means silent playback, not
-  // paused playback — claw it back as soon as the platform allows
-  audioCtx.addEventListener("statechange", () => {
-    if (audioCtx.state === "suspended" && !audio.paused) resumeCtx();
-  });
-  for (const el of [deckA, deckB]) {
-    const src = audioCtx.createMediaElementSource(el);
-    const g = audioCtx.createGain();
-    src.connect(g).connect(audioCtx.destination);
-    g.gain.value = userVol;
-    el.volume = 1;            // gain owns loudness from here on
-    gains.set(el, g);
-  }
-}
-
-function resumeCtx() {
-  if (!audioCtx || audioCtx.state === "running") return;
-  claimPlaybackSession();     // session type can be reset by an interruption
-  audioCtx.resume().catch(() => {});
-}
-
-// one volume knob for both modes: gain node when the graph runs, element volume otherwise
-function setVol(el, v) {
-  const g = gains.get(el);
-  if (g) g.gain.value = v; else el.volume = v;
-}
-
-// mobile browsers only allow play() on elements a user has touched, and
-// AudioContext starts suspended — fix both inside the first real gesture
+// mobile browsers only allow play() on elements a user has touched. Only the
+// crossfade ever needs the second deck, so where there is no crossfade the
+// player stays on one element — which is also what lets it start the next track
+// while the phone is locked.
 function unlockAudio() {
-  ensureGraph();
-  resumeCtx();
-  if (blessed || fading) return;   // during a fade the idle deck is the outgoing one
+  if (!canFade || blessed || fading) return;   // during a fade the idle deck is the outgoing one
   blessed = true;
   const idle = audio === deckA ? deckB : deckA;
   idle.muted = true;
@@ -157,13 +116,6 @@ async function loadPlaylist() {
     base = Array.isArray(data) ? "" : data.base || "";
     if (base && !base.endsWith("/")) base += "/";
     setStorageUI(Array.isArray(data) ? null : data.usedBytes);
-    // decide fade mode before any src is set: crossorigin must be in place first.
-    // The graph is a last resort — it is the only way to fade where element
-    // volume is read-only, but it costs background playback unless the audio
-    // session can be claimed. Screen-off music beats a crossfade, so anywhere
-    // else (desktop, Android, pre-16.4 iOS) the decks stay unrouted.
-    webAudio = !canFade && hasAudioSession && (await probeCors());
-    if (webAudio) { deckA.crossOrigin = "anonymous"; deckB.crossOrigin = "anonymous"; }
     try { durations = JSON.parse(localStorage.getItem("durations")) || {}; } catch (_) { durations = {}; }
     rebuildOrder();
     render();
@@ -331,7 +283,7 @@ function nextOrderPos() {
 }
 
 function maybeMix() {
-  if (!mix || (!canFade && !gains.size) || fading || seeking || audio.paused) return;
+  if (!mix || !canFade || fading || seeking || audio.paused) return;
   const dur = audio.duration;
   if (!isFinite(dur) || !dur) return;
   const fade = Math.min(MIX_SECS, dur / 3);
@@ -351,47 +303,27 @@ function beginFade(orderPos, secs) {
   audio = to;
   setNowPlayingUI(t);
   to.play().catch(() => {});
-  if (gains.size && audioCtx) {
-    // ramps on the audio clock survive background timer throttling on mobile
-    const n = 32;
-    const down = new Float32Array(n), up = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const x = i / (n - 1);
-      down[i] = Math.cos((x * Math.PI) / 2) * userVol;          // equal-power
-      up[i] = Math.cos(((1 - x) * Math.PI) / 2) * userVol;
-    }
-    const t0 = audioCtx.currentTime;
-    for (const g of gains.values()) g.gain.cancelScheduledValues(t0);
-    gains.get(from).gain.setValueCurveAtTime(down, t0, secs);
-    gains.get(to).gain.setValueCurveAtTime(up, t0, secs);
-    fading = { id: setTimeout(endFade, secs * 1000 + 250), from, timer: "timeout" };
-  } else {
-    const t0 = performance.now();
-    const id = setInterval(() => {
-      const x = Math.min(1, (performance.now() - t0) / (secs * 1000));
-      from.volume = Math.cos((x * Math.PI) / 2) * userVol;      // equal-power
-      to.volume = Math.cos(((1 - x) * Math.PI) / 2) * userVol;
-      if (x === 1) endFade();
-    }, 50);
-    fading = { id, from, timer: "interval" };
-  }
+  const t0 = performance.now();
+  const id = setInterval(() => {
+    const x = Math.min(1, (performance.now() - t0) / (secs * 1000));
+    from.volume = Math.cos((x * Math.PI) / 2) * userVol;        // equal-power
+    to.volume = Math.cos(((1 - x) * Math.PI) / 2) * userVol;
+    if (x === 1) endFade();
+  }, 50);
+  fading = { id, from };
   saveLast();
 }
 
 // finishes or cancels a crossfade: outgoing deck is silenced and unloaded
 function endFade() {
   if (!fading) return;
-  (fading.timer === "timeout" ? clearTimeout : clearInterval)(fading.id);
+  clearInterval(fading.id);
   const from = fading.from;
   fading = null;
   from.pause();
   from.removeAttribute("src");
   from.load();
-  if (audioCtx) {
-    const t = audioCtx.currentTime;
-    for (const g of gains.values()) g.gain.cancelScheduledValues(t);
-    setVol(from, userVol);    // silent while unloaded; primed for its next turn
-  }
+  setVol(from, userVol);      // silent while unloaded; primed for its next turn
   setVol(audio, userVol);
 }
 
@@ -464,7 +396,7 @@ function wireDeck(el) {
 
   el.addEventListener("play", () => {
     if (el !== audio) return;
-    resumeCtx();              // a lock/unlock cycle can leave the context suspended
+    claimPlaybackSession();   // an interruption (call, alarm) resets the session type
     stateLed.className = "state-led play";
     setChannels(true);
     setPlaybackState("playing");
@@ -551,7 +483,7 @@ function vizFrame() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
-  resumeCtx();     // unlocking the phone is the first chance to undo a suspend
+  claimPlaybackSession();
   vizRun();
 });
 
@@ -614,6 +546,17 @@ $("btn-mix").addEventListener("click", () => {
 });
 $("btn-mix").classList.toggle("on", mix);
 
+// crossfade needs a writable element volume; on iOS it would need an AudioContext,
+// and an AudioContext costs playback with the screen off. Say so instead of
+// leaving a button that does nothing.
+if (!canFade) {
+  mix = false;
+  const b = $("btn-mix");
+  b.classList.remove("on");
+  b.disabled = true;
+  b.title = "crossfade unavailable here — keeps playback alive when the screen locks";
+}
+
 seek.addEventListener("input", () => { seeking = true; });
 seek.addEventListener("change", () => {
   if (audio.duration) audio.currentTime = (seek.value / 1000) * audio.duration;
@@ -660,7 +603,7 @@ function updatePositionState() {
 
 if ("mediaSession" in navigator) {
   const ms = navigator.mediaSession;
-  ms.setActionHandler("play", () => { resumeCtx(); play(); });
+  ms.setActionHandler("play", play);
   ms.setActionHandler("pause", pause);
   ms.setActionHandler("previoustrack", prev);
   ms.setActionHandler("nexttrack", next);
