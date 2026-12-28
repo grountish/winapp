@@ -97,25 +97,31 @@ function setStorageUI(usedBytes) {
   el.title = "bucket storage: " + gb.toFixed(2) + " GB of 10 GB (" + pct.toFixed(1) + "%)";
 }
 
+// dynamic endpoint first (lists the bucket live), committed manifest as fallback
+async function fetchPlaylist() {
+  const sources = [window.PLAYLIST_URL, "playlist.json"].filter(Boolean);
+  for (const url of sources) {
+    try {
+      const res = await fetch(url, { cache: "no-cache" });
+      if (!res.ok) throw new Error(res.status);
+      return await res.json();
+    } catch (_) {}
+  }
+  throw new Error("no playlist source reachable");
+}
+
+function applyPlaylist(data) {
+  tracks = Array.isArray(data) ? data : data.tracks || [];
+  base = Array.isArray(data) ? "" : data.base || "";
+  if (base && !base.endsWith("/")) base += "/";
+  setStorageUI(Array.isArray(data) ? null : data.usedBytes);
+  pruneStaged();
+}
+
 async function loadPlaylist() {
   statusEl.textContent = "loading...";
   try {
-    // dynamic endpoint first (lists the bucket live), committed manifest as fallback
-    const sources = [window.PLAYLIST_URL, "playlist.json"].filter(Boolean);
-    let data = null;
-    for (const url of sources) {
-      try {
-        const res = await fetch(url, { cache: "no-cache" });
-        if (!res.ok) throw new Error(res.status);
-        data = await res.json();
-        break;
-      } catch (_) {}
-    }
-    if (!data) throw new Error("no playlist source reachable");
-    tracks = Array.isArray(data) ? data : data.tracks || [];
-    base = Array.isArray(data) ? "" : data.base || "";
-    if (base && !base.endsWith("/")) base += "/";
-    setStorageUI(Array.isArray(data) ? null : data.usedBytes);
+    applyPlaylist(await fetchPlaylist());
     try { durations = JSON.parse(localStorage.getItem("durations")) || {}; } catch (_) { durations = {}; }
     rebuildOrder();
     render();
@@ -143,9 +149,15 @@ function label(t) {
   return (t.artist ? t.artist + " - " : "") + t.title;
 }
 
+// rename (pencil) and delete (cross / undo arrow, drawn by CSS) buttons; CSS
+// shows them only in edit mode. U+FE0E keeps iOS from drawing emoji glyphs.
+const ACTS = '<span class="acts"><button class="act ren" title="rename">\u270E\uFE0E</button>' +
+             '<button class="act del" title="delete"></button></span>';
+
 function render() {
   const q = $("filter").value.trim().toLowerCase();
   playlistEl.innerHTML = "";
+  playlistEl.classList.toggle("editing", editing);
   const frag = document.createDocumentFragment();
   let group = null;      // container for the current album run
   let groupKey = null;   // album of that run ("" = loose tracks)
@@ -162,20 +174,27 @@ function render() {
         // a filter search always shows its matches expanded
         group.className = "group" + (!q && collapsed.has(alb) ? " closed" : "");
         const hdr = document.createElement("div");
-        hdr.className = "row hdr";
+        const albDel = staged.delAlbums.has(alb);
+        const albRen = staged.renAlbums.get(alb);
+        hdr.className = "row hdr" + (albDel ? " st-del" : albRen ? " st-ren" : "");
         hdr.dataset.album = alb;
-        hdr.innerHTML = '<span class="twist"></span><span class="name"></span><span class="cnt"></span>';
-        hdr.querySelector(".name").textContent = alb;
+        hdr.innerHTML = '<span class="twist"></span><span class="name"></span><span class="cnt"></span>' + ACTS;
+        hdr.querySelector(".name").textContent = albRen || alb;
+        if (albRen) hdr.title = "was: " + alb;
         group.appendChild(hdr);
         frag.appendChild(group);
       }
     }
 
+    const del = staged.delTracks.has(t.path) || (alb && staged.delAlbums.has(alb));
+    const ren = staged.renTracks.get(t.path);
     const row = document.createElement("div");
-    row.className = "row" + (i === currentIndex() ? " current" : "");
+    row.className = "row" + (i === currentIndex() ? " current" : "") +
+      (del ? " st-del" : ren ? " st-ren" : "");
     row.dataset.index = i;
-    row.innerHTML = '<span class="name"></span><span class="dur"></span>';
-    row.querySelector(".name").textContent = (i + 1) + ". " + label(t);
+    row.innerHTML = '<span class="name"></span><span class="dur"></span>' + ACTS;
+    row.querySelector(".name").textContent = (i + 1) + ". " + (ren || label(t));
+    if (ren) row.title = "was: " + label(t);
     row.querySelector(".dur").textContent = durations[t.path] ? fmt(durations[t.path]) : "";
     (group || frag).appendChild(row);
   });
@@ -487,16 +506,326 @@ document.addEventListener("visibilitychange", () => {
   vizRun();
 });
 
+// ---------- edit mode (rename / delete, staged until COMMIT) ----------
+// Edits pile up locally; COMMIT sends them to the worker's POST /commit, which
+// applies them to R2. They only delete or move objects — nothing new is stored,
+// so the bucket never grows from here (uploads stay with SpotiFLAC).
+
+const EDIT_URL = window.PLAYLIST_URL
+  ? new URL("commit", new URL(window.PLAYLIST_URL, location.href)).href   // sibling of playlist.json
+  : "";
+let editing = false;
+let committing = false;
+const staged = {
+  delTracks: new Set(),   // track path
+  delAlbums: new Set(),   // album name (= folder name)
+  renTracks: new Map(),   // track path -> new "Artist - Title"
+  renAlbums: new Map(),   // album name -> new folder name
+};
+
+const dirOf = (path) => { const i = path.lastIndexOf("/"); return i < 0 ? "" : path.slice(0, i); };
+const parentOf = (dir) => { const i = dir.lastIndexOf("/"); return i < 0 ? "" : dir.slice(0, i + 1); };
+// a "/" in a name would silently create a sub-folder
+const safeName = (s) => s.replace(/[\/\\]/g, "-").replace(/\s+/g, " ").trim();
+const trackAt = (row) => tracks[Number(row.dataset.index)];
+
+// every folder holding this album's tracks (normally one)
+function albumDirs(alb) {
+  return [...new Set(tracks.filter((t) => t.album === alb).map((t) => dirOf(t.path)))];
+}
+
+// display text is "Artist - Title"; files are stored as "Title - Artist.ext"
+// (the worker splits on the last " - "), so split the text on the first one
+function renamedKey(t, text) {
+  const i = text.indexOf(" - ");
+  const artist = i < 0 ? "" : safeName(text.slice(0, i));
+  const title = safeName(i < 0 ? text : text.slice(i + 3));
+  if (!title) return null;
+  const file = title + (artist ? " - " + artist : "") + t.path.slice(t.path.lastIndexOf("."));
+  const dir = dirOf(t.path);
+  return dir ? dir + "/" + file : file;
+}
+
+// forget staged edits whose track/album vanished (bucket changed underneath)
+function pruneStaged() {
+  const paths = new Set(tracks.map((t) => t.path));
+  const albums = new Set(tracks.map((t) => t.album).filter(Boolean));
+  for (const p of staged.delTracks) if (!paths.has(p)) staged.delTracks.delete(p);
+  for (const p of staged.renTracks.keys()) if (!paths.has(p)) staged.renTracks.delete(p);
+  for (const a of staged.delAlbums) if (!albums.has(a)) staged.delAlbums.delete(a);
+  for (const a of staged.renAlbums.keys()) if (!albums.has(a)) staged.renAlbums.delete(a);
+  if (editing) updateEditBar();
+}
+
+// Ordered so a track renamed inside an album that is also renamed moves twice
+// cleanly: track renames run in the old folder, then the folder moves.
+function buildOps() {
+  const out = [];   // { op, line, ref }
+  const inDeletedAlbum = (t) => t.album && staged.delAlbums.has(t.album);
+  const byPath = new Map(tracks.map((t) => [t.path, t]));
+
+  for (const path of staged.delTracks) {
+    const t = byPath.get(path);
+    if (t && !inDeletedAlbum(t)) out.push({ op: { op: "delete", key: path }, line: "DELETE  " + label(t), ref: "dt:" + path });
+  }
+  for (const alb of staged.delAlbums) {
+    for (const dir of albumDirs(alb)) {
+      out.push({ op: { op: "deleteDir", dir }, line: "DELETE ALBUM  " + alb + "  (whole folder)", ref: "da:" + alb });
+    }
+  }
+  for (const [path, text] of staged.renTracks) {
+    const t = byPath.get(path);
+    if (!t || inDeletedAlbum(t) || staged.delTracks.has(path)) continue;
+    const to = renamedKey(t, text);
+    if (to && to !== path) out.push({ op: { op: "rename", from: path, to }, line: "RENAME  " + label(t) + "  ->  " + text, ref: "rt:" + path });
+  }
+  for (const [alb, name] of staged.renAlbums) {
+    if (staged.delAlbums.has(alb)) continue;
+    for (const dir of albumDirs(alb)) {
+      out.push({ op: { op: "renameDir", from: dir, to: parentOf(dir) + name }, line: "RENAME ALBUM  " + alb + "  ->  " + name, ref: "ra:" + alb });
+    }
+  }
+  return out;
+}
+
+function unstage(ref) {
+  const kind = ref.slice(0, 2), id = ref.slice(3);
+  if (kind === "dt") staged.delTracks.delete(id);
+  else if (kind === "da") staged.delAlbums.delete(id);
+  else if (kind === "rt") staged.renTracks.delete(id);
+  else if (kind === "ra") staged.renAlbums.delete(id);
+}
+
+function updateEditBar() {
+  const n = buildOps().length;
+  $("edit-count").textContent = n + (n === 1 ? " change" : " changes");
+  $("btn-commit").disabled = !n || committing;
+  $("btn-commit").classList.toggle("on", n > 0);
+  $("btn-discard").disabled = !n || committing;
+}
+
+function toggleDelete(row) {
+  if (row.classList.contains("hdr")) {
+    const alb = row.dataset.album;
+    if (staged.delAlbums.has(alb)) staged.delAlbums.delete(alb); else staged.delAlbums.add(alb);
+  } else {
+    const t = trackAt(row);
+    if (t.album && staged.delAlbums.has(t.album)) return;   // undo the album instead
+    if (staged.delTracks.has(t.path)) staged.delTracks.delete(t.path); else staged.delTracks.add(t.path);
+  }
+  render();
+  updateEditBar();
+}
+
+// swaps the row's name for a text box: Enter or leaving the box keeps it, Esc cancels
+function startRename(row) {
+  const hdr = row.classList.contains("hdr");
+  const t = hdr ? null : trackAt(row);
+  const original = hdr ? row.dataset.album : label(t);
+  const current = hdr ? staged.renAlbums.get(original) || original : staged.renTracks.get(t.path) || original;
+  const nameEl = row.querySelector(".name");
+  const input = document.createElement("input");
+  input.className = "rename";
+  input.value = current;
+  input.spellcheck = false;
+  input.autocapitalize = "off";
+  nameEl.textContent = "";
+  nameEl.appendChild(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = (keep) => {
+    if (done) return;
+    done = true;
+    const text = safeName(input.value);
+    if (keep && text) {
+      const map = hdr ? staged.renAlbums : staged.renTracks;
+      const id = hdr ? original : t.path;
+      // typing the original name back (or one that maps to the same file) un-stages it
+      const same = hdr ? text === original : renamedKey(t, text) === t.path;
+      if (same) map.delete(id); else map.set(id, text);
+    }
+    // a render() elsewhere (e.g. typing in the filter) can remove the box and
+    // fire this blur mid-render; that render already shows the new state
+    if (input.isConnected) render();
+    updateEditBar();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+
+async function postCommit(ops, token) {
+  const res = await fetch(EDIT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: JSON.stringify({ ops }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    localStorage.removeItem("editToken");
+    throw Object.assign(new Error("wrong password"), { auth: true });
+  }
+  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  return data.results || [];
+}
+
+// asks once per device, checks it against the worker, remembers it
+async function ensureToken() {
+  let token = localStorage.getItem("editToken");
+  if (!token) {
+    token = (prompt("Edit password (the worker's EDIT_TOKEN):") || "").trim();
+    if (!token) return null;
+  }
+  try {
+    await postCommit([], token);
+  } catch (err) {
+    alert(err.auth ? "Wrong password." : "Can't reach the editor: " + err.message);
+    return null;
+  }
+  localStorage.setItem("editToken", token);
+  return token;
+}
+
+async function setEditing(on) {
+  if (on === editing) return;
+  if (on && !(await ensureToken())) return;
+  if (!on && buildOps().length && !confirm("Leave edit mode and discard the staged changes?")) return;
+  if (!on) discardStaged();
+  editing = on;
+  $("btn-edit").classList.toggle("on", on);
+  $("edit-bar").hidden = !on;
+  render();
+  updateEditBar();
+}
+
+function discardStaged() {
+  staged.delTracks.clear(); staged.delAlbums.clear();
+  staged.renTracks.clear(); staged.renAlbums.clear();
+}
+
+// where a key ends up after one applied op (null = deleted)
+function mapPath(p, op) {
+  if (p == null) return p;
+  switch (op.op) {
+    case "delete": return p === op.key ? null : p;
+    case "deleteDir": return p.startsWith(op.dir + "/") ? null : p;
+    case "rename": return p === op.from ? op.to : p;
+    case "renameDir": return p.startsWith(op.from + "/") ? op.to + "/" + p.slice(op.from.length + 1) : p;
+  }
+  return p;
+}
+
+async function commitEdits() {
+  const items = buildOps();
+  if (!items.length || committing) return;
+  const lines = items.map((x) => x.line);
+  const shown = lines.slice(0, 20).join("\n") + (lines.length > 20 ? "\n... and " + (lines.length - 20) + " more" : "");
+  if (!confirm("Apply these to R2? Deleting can't be undone.\n\n" + shown)) return;
+  const token = await ensureToken();
+  if (!token) return;
+
+  committing = true;
+  updateEditBar();
+  const applied = [];        // ops that succeeded, in order
+  const failedRefs = new Set();
+  const errors = [];
+  // one op per request: live progress, and a big album can't hit the
+  // worker's per-request limits alongside everything else
+  for (let i = 0; i < items.length; i++) {
+    statusEl.textContent = "commit " + (i + 1) + "/" + items.length;
+    try {
+      const [r] = await postCommit([items[i].op], token);
+      if (r && r.ok) applied.push(items[i].op);
+      else { failedRefs.add(items[i].ref); errors.push(items[i].line + "\n   " + (r ? r.error : "no result")); }
+    } catch (err) {
+      failedRefs.add(items[i].ref);
+      errors.push(items[i].line + "\n   " + err.message);
+      if (err.auth) break;   // no point sending the rest
+    }
+  }
+  for (const x of items) if (!failedRefs.has(x.ref) && applied.includes(x.op)) unstage(x.ref);
+  committing = false;
+
+  await refreshAfterCommit(applied);
+  statusEl.textContent = errors.length ? errors.length + " failed" : tracks.length + " tracks";
+  if (errors.length) alert("Some changes failed and are still staged:\n\n" + errors.join("\n"));
+}
+
+// reload the list without cutting off what's playing; follow it if it moved
+async function refreshAfterCommit(applied) {
+  const remap = (p) => applied.reduce(mapPath, p);
+  const curPath = currentIndex() >= 0 ? tracks[currentIndex()].path : null;
+
+  const moved = {};
+  for (const [p, s] of Object.entries(durations)) { const q = remap(p); if (q) moved[q] = s; }
+  durations = moved;
+  try { localStorage.setItem("durations", JSON.stringify(durations)); } catch (_) {}
+  for (const op of applied) {
+    const oldAlb = op.op === "renameDir" && op.from.split("/").pop();
+    if (oldAlb && collapsed.has(oldAlb)) {     // keep a folded album folded under its new name
+      setCollapsed(oldAlb, false);
+      setCollapsed(op.to.split("/").pop(), true);
+    }
+  }
+
+  try {
+    applyPlaylist(await fetchPlaylist());
+  } catch (_) {
+    statusEl.textContent = "reload failed";
+    return;
+  }
+  rebuildOrder();
+  pos = -1;
+  if (curPath) {
+    const newPath = remap(curPath);
+    const i = newPath ? tracks.findIndex((t) => t.path === newPath) : -1;
+    if (i === -1) {
+      stop();                                   // the playing track was deleted
+    } else {
+      if (shuffle) { const p = order.indexOf(i); [order[0], order[p]] = [order[p], order[0]]; }
+      pos = order.indexOf(i);
+      if (newPath !== curPath) {                // renamed: old URL is gone
+        const at = audio.currentTime, wasPlaying = !audio.paused;
+        endFade();
+        loadTrack(tracks[i]);
+        audio.currentTime = at;
+        if (wasPlaying) audio.play().catch(() => {});
+      }
+      saveLast();
+    }
+  }
+  render();
+  updateEditBar();
+}
+
 // ---------- ui wiring ----------
 
 playlistEl.addEventListener("click", (e) => {
+  if (e.target.closest("input.rename")) return;       // typing a new name
+  const act = e.target.closest(".act");
+  if (act) {
+    const row = act.closest(".row");
+    if (act.classList.contains("del")) toggleDelete(row);
+    else startRename(row);
+    return;
+  }
   const hdr = e.target.closest(".row.hdr");
   if (hdr) {
     setCollapsed(hdr.dataset.album, !hdr.parentElement.classList.contains("closed"));
     return;
   }
+  if (editing) return;                                 // edit mode: rows don't play
   const row = e.target.closest(".row");
   if (row) playTrack(Number(row.dataset.index));
+});
+
+playlistEl.addEventListener("dblclick", (e) => {
+  const row = editing && e.target.closest(".row");
+  if (row && !e.target.closest(".act, input.rename")) startRename(row);
 });
 
 $("btn-playb").addEventListener("click", play);
@@ -506,6 +835,15 @@ $("btn-next").addEventListener("click", next);
 $("btn-prev").addEventListener("click", prev);
 $("btn-eject").addEventListener("click", loadPlaylist);
 $("filter").addEventListener("input", render);
+$("btn-edit").hidden = !EDIT_URL;     // no worker = nothing to commit to
+$("btn-edit").addEventListener("click", () => setEditing(!editing));
+$("btn-commit").addEventListener("click", commitEdits);
+$("btn-discard").addEventListener("click", () => {
+  if (!confirm("Discard all staged changes?")) return;
+  discardStaged();
+  render();
+  updateEditBar();
+});
 $("vol").addEventListener("input", (e) => {
   userVol = e.target.value / 100;
   if (!fading) setVol(audio, userVol);   // during a fade the ramp rescales both decks

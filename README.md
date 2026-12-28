@@ -79,6 +79,31 @@ live — anything uploaded by any tool appears on the next reload:
 3. Commit + push once. After that, uploads appear without any re-push;
    the committed `playlist.json` remains as a fallback if the Worker is down.
 
+## Editing (rename / delete)
+
+With the Worker deployed, the playlist footer has an **EDIT** button. In edit
+mode every track and album row gets ✎ (rename) and ✕ (delete). Changes are
+only staged — red = will be deleted, gold `*` = will be renamed — until you
+press **COMMIT**, which lists everything and applies it to the bucket.
+
+- Deleting an album removes its whole folder (cover art and anything else in it).
+- Renaming a track rewrites its filename (`Title - Artist.ext`); renaming an
+  album renames its folder. Tags inside the audio files are not touched.
+- R2 has no trash: a committed delete is permanent.
+- Edits only delete or move files, so they never add storage. New music still
+  comes from SpotiFLAC's push, which enforces the 10 GB limit.
+
+One-time setup — pick a password and store it as a Worker secret (it never goes
+in the repo):
+
+```sh
+cd worker && npx wrangler secret put EDIT_TOKEN
+```
+
+The player asks for it the first time you press EDIT and remembers it on that
+device. Without the secret, the Worker refuses all edits. For local
+`wrangler dev`, put `EDIT_TOKEN=...` in `worker/.dev.vars` (gitignored).
+
 iPhone: open the player URL in Safari → Share → **Add to Home Screen**.
 
 Track metadata comes from the file layout: folder = album, filename = title,

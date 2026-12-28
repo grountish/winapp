@@ -336,6 +336,56 @@ body {
 .row.hdr.current-in { color: #fff; }
 .row.hdr.current-in .twist { color: #fff; }
 
+/* ---------- edit mode ---------- */
+
+.row .acts { display: none; flex: 0 0 auto; gap: 3px; align-self: center; }
+#playlist.editing .row .acts { display: flex; }
+
+.act {
+  width: 26px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  font: 12px/1 "Tahoma", "Geneva", "Verdana", sans-serif;
+  color: var(--text);
+  background: linear-gradient(#4a4a68, var(--chrome) 40%, #2c2c46);
+  border: 1px solid var(--lo);
+  box-shadow: inset 1px 1px 0 var(--hi), inset -1px -1px 0 var(--lo);
+}
+.act:active { box-shadow: inset 1px 1px 0 var(--lo), inset -1px -1px 0 var(--hi); background: var(--chrome-deep); }
+.act.del::before { content: "\2715\FE0E"; }           /* ✕ */
+.row.st-del .act.del::before { content: "\21B6\FE0E"; } /* ↶ undo */
+.row.st-del .act.ren { visibility: hidden; }
+
+/* a track inside a deleted album shows as deleted, but is undone via the album */
+.group .row.hdr.st-del ~ .row .acts { visibility: hidden; }
+
+.row.st-del .name { color: #c03838; text-decoration: line-through; }
+.row.st-ren .name { color: var(--gold); }
+.row.st-ren .name::after { content: " *"; }
+
+input.rename {
+  width: 100%;
+  padding: 1px 3px;
+  background: #000;
+  color: var(--pl-green);
+  border: 1px solid var(--gold);
+  font: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+/* iOS zooms the page into any focused input under 16px */
+@media (pointer: coarse) { input.rename { font-size: 16px; } }
+
+.edit-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 0;
+}
+.edit-bar[hidden] { display: none; }
+#edit-count { color: var(--gold); }
+
 .pl-footer {
   display: flex;
   align-items: center;
@@ -344,6 +394,7 @@ body {
 }
 
 .pl-footer .lcd.tag { flex: 0 0 auto; }
+.pl-footer .lit-btn[hidden] { display: none; }
 
 /* bucket storage meter */
 #storage {

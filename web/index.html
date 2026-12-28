@@ -79,10 +79,19 @@
 
   <main id="playlist"></main>
 
+  <!-- staged edits: nothing reaches R2 until COMMIT -->
+  <div id="edit-bar" class="edit-bar" hidden>
+    <span id="edit-count" class="lcd tag">0 changes</span>
+    <span class="tspacer"></span>
+    <button id="btn-discard" class="lit-btn">DISCARD</button>
+    <button id="btn-commit" class="lit-btn">COMMIT</button>
+  </div>
+
   <div class="pl-footer">
     <input id="filter" type="search" placeholder="filter..." autocomplete="off">
     <span id="storage" hidden><span class="meter"><span class="fill"></span></span><span class="used lcd"></span></span>
     <span id="status" class="lcd tag">loading...</span>
+    <button id="btn-edit" class="lit-btn" title="rename / delete tracks and albums" hidden>EDIT</button>
   </div>
 </section>
 
