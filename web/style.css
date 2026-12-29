@@ -314,6 +314,9 @@ body {
 
 .row .dur { color: var(--pl-green); font-size: 12px; }
 
+/* green lamp: this track is stored on the phone and plays without signal */
+.row.saved .dur::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-right: 5px; vertical-align: 2px; background: #00e800; }
+
 .row.current { color: #fff; background: #2a2a58; }
 .row.current .dur { color: #fff; }
 

@@ -1,7 +1,7 @@
 "use strict";
 
-const CACHE = "winapp-v8";
-const SHELL = ["index.html", "style.css", "app.js", "manifest.json", "icon-192.png", "icon-512.png", "fonts/DSEG7Classic-Bold.woff2"];
+const CACHE = "winapp-v9";
+const SHELL = ["index.html", "style.css", "offline.js", "app.js", "manifest.json", "icon-192.png", "icon-512.png", "fonts/DSEG7Classic-Bold.woff2"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -21,6 +21,13 @@ self.addEventListener("fetch", (e) => {
 
   // audio: let the browser handle it natively (range requests / streaming)
   if (url.pathname.includes("/music/")) return;
+
+  // opening the app, whatever the URL looks like ("/", "?x"): the stored page, so
+  // it starts without signal
+  if (e.request.mode === "navigate") {
+    e.respondWith(caches.match("index.html").then((hit) => hit || fetch(e.request)));
+    return;
+  }
 
   // playlist: network first, cache fallback
   if (url.pathname.endsWith("playlist.json")) {

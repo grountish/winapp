@@ -11,6 +11,10 @@ bucket (free tier: 10 GB storage, unlimited egress). No app signing, no
 - Winamp `prev` behavior: >3s into a track, prev restarts it
 - Lock screen / Control Center controls (Media Session API)
 - Resumes last track + position on relaunch
+- Made for weak signal: the next 3 tracks download ahead in small resumable
+  pieces and stay on the phone (up to 1 GB, least recently played dropped
+  first). A green lamp in the playlist marks tracks that play without signal
+- Opens and plays stored tracks with no connection at all
 - Classic black + green LCD look
 - Installable PWA (offline app shell; audio streams from bucket)
 
@@ -24,6 +28,10 @@ scripts/   gen-playlist.py  — folder -> playlist.json
 worker/    Cloudflare Worker — serves playlist.json built live from the
            bucket listing (optional; makes uploads appear without a re-push)
 ```
+
+In `web/`: `app.js` is the player, `offline.js` downloads and stores upcoming
+tracks, `sw.js` keeps the app itself on the phone (bump `CACHE` in it whenever a
+file in `web/` changes, or phones keep the old version).
 
 ## Setup (one time)
 
